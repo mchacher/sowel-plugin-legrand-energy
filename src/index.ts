@@ -52,6 +52,7 @@ interface DiscoveredDevice {
 interface DeviceManager {
   upsertFromDiscovery(integrationId: string, source: string, discovered: DiscoveredDevice): void;
   updateDeviceData(integrationId: string, sourceDeviceId: string, payload: Record<string, unknown>, sourceTimestamp?: number): void;
+  updateDeviceStatus(integrationId: string, sourceDeviceId: string, status: "online" | "offline"): void;
   removeStaleDevices(integrationId: string, activeIds: Set<string>): void;
   migrateIntegrationId(oldIntegrationId: string, newIntegrationId: string, models?: string[]): number;
 }
@@ -322,6 +323,7 @@ class LegrandEnergyPlugin implements IntegrationPlugin {
 
   // Meter tracking
   private moduleNames = new Map<string, string>();
+  private unreachable = new Set<string>();
   private bridgeId: string | null = null;
   private mainMeterName: string | null = null;
   private lastEmittedWindowTs = 0;
@@ -527,10 +529,18 @@ class LegrandEnergyPlugin implements IntegrationPlugin {
   private async pollMeterStatus(): Promise<void> {
     const status = await this.bridge!.getHomeStatus(this.homeId);
     const modules = status.body.home.modules;
+    this.unreachable.clear();
 
     for (const mod of modules) {
       const friendlyName = this.moduleNames.get(mod.id);
       if (!friendlyName) continue;
+
+      // No data for an unreachable meter, here or in pollEnergy(): updateDeviceData would flip it back online.
+      if (mod.reachable === false) {
+        this.unreachable.add(friendlyName);
+        this.deviceManager.updateDeviceStatus(INTEGRATION_ID, friendlyName, "offline");
+        continue;
+      }
 
       const payload: Record<string, unknown> = {};
       if (mod.power !== undefined) payload.power = mod.power;
@@ -557,8 +567,8 @@ class LegrandEnergyPlugin implements IntegrationPlugin {
         const { consumption, production, autoconso, injection } = await this.queryEnergyWindow(windowStart, windowEnd);
         if (consumption <= 0 && production <= 0) continue;
 
-        // Write consumption to main meter
-        if (consumption > 0) {
+        // Write consumption to main meter (windows skipped while unreachable are rewritten by the lookback)
+        if (consumption > 0 && !this.unreachable.has(this.mainMeterName)) {
           this.deviceManager.updateDeviceData(
             INTEGRATION_ID, this.mainMeterName!, { energy: consumption }, windowStart,
           );
@@ -567,7 +577,7 @@ class LegrandEnergyPlugin implements IntegrationPlugin {
         // Write production to configured device
         if (production > 0) {
           const prodDeviceName = this.getSetting("production_device_name");
-          if (prodDeviceName) {
+          if (prodDeviceName && !this.unreachable.has(prodDeviceName)) {
             this.deviceManager.updateDeviceData(
               INTEGRATION_ID, prodDeviceName, { energy: production, autoconso, injection }, windowStart,
             );
@@ -583,7 +593,7 @@ class LegrandEnergyPlugin implements IntegrationPlugin {
       }
 
       // Write demand_30min (instantaneous power estimate from last bucket)
-      if (lastBucketEnergy > 0) {
+      if (lastBucketEnergy > 0 && !this.unreachable.has(this.mainMeterName)) {
         this.deviceManager.updateDeviceData(INTEGRATION_ID, this.mainMeterName!, {
           demand_30min: Math.round(lastBucketEnergy * 2), // Wh per 30min → W
         });
