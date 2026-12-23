@@ -1,6 +1,6 @@
 {
   "name": "sowel-plugin-legrand-energy",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Sowel plugin: Legrand Energy (NLPC/NLY meters)",
   "type": "module",
   "main": "dist/index.js",
